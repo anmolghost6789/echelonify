@@ -6,3 +6,4 @@ data/*.db
 data/*.db-*
 .env*
 !.env.example
+tsconfig.tsbuildinfo

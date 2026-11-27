@@ -2,13 +2,13 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { archiveSubmissionRevision, listStatusEvents, recordStatusEvent } from './history'
-import { createTestDb, insertSubmission, insertTask, insertUser } from './test-support'
+import { createTestDb, insertSubmission, insertTask, insertUser, queryAll, queryOne } from './test-support'
 
-test('archiving keeps a copy of the previous submission', () => {
-  const database = createTestDb()
-  insertUser(database, { id: 'usr_expert', role: 'expert', status: 'active' })
-  insertTask(database, { id: 'tsk_1', status: 'assigned', assigneeId: 'usr_expert' })
-  insertSubmission(database, {
+test('archiving keeps a copy of the previous submission', async () => {
+  const database = await createTestDb()
+  await insertUser(database, { id: 'usr_expert', role: 'expert', status: 'active' })
+  await insertTask(database, { id: 'tsk_1', status: 'assigned', assigneeId: 'usr_expert' })
+  await insertSubmission(database, {
     id: 'sub_1',
     taskId: 'tsk_1',
     expertId: 'usr_expert',
@@ -16,26 +16,23 @@ test('archiving keeps a copy of the previous submission', () => {
     note: 'Split criterion E3.',
   })
 
-  const previous = database
-    .prepare('SELECT id, summary, hours, status, review_note, created_at FROM submissions WHERE id = ?')
-    .get('sub_1') as {
+  const previous = (await queryOne<{
     id: string
     summary: string
     hours: number
     status: string
     review_note: string | null
     created_at: string
-  }
+  }>(database, 'SELECT id, summary, hours, status, review_note, created_at FROM submissions WHERE id = $1', ['sub_1']))!
 
-  archiveSubmissionRevision(database, previous, '2026-02-01T00:00:00.000Z')
-  archiveSubmissionRevision(database, previous, '2026-02-02T00:00:00.000Z')
+  await archiveSubmissionRevision(database, previous, '2026-02-01T00:00:00.000Z')
+  await archiveSubmissionRevision(database, previous, '2026-02-02T00:00:00.000Z')
 
-  const revisions = database
-    .prepare(
-      `SELECT summary, hours, status, review_note, created_at, archived_at
-       FROM submission_revisions ORDER BY archived_at ASC`,
-    )
-    .all() as Array<Record<string, unknown>>
+  const revisions = await queryAll(
+    database,
+    `SELECT summary, hours, status, review_note, created_at, archived_at
+     FROM submission_revisions ORDER BY archived_at ASC`,
+  )
 
   assert.equal(revisions.length, 2)
   assert.deepEqual(
@@ -50,18 +47,18 @@ test('archiving keeps a copy of the previous submission', () => {
     },
   )
 
-  const live = database.prepare('SELECT status, review_note FROM submissions WHERE id = ?').get('sub_1')
+  const live = await queryOne(database, 'SELECT status, review_note FROM submissions WHERE id = $1', ['sub_1'])
   assert.deepEqual({ ...(live as Record<string, unknown>) }, {
     status: 'changes_requested',
     review_note: 'Split criterion E3.',
   })
 })
 
-test('status events are listed newest first with the actor name', () => {
-  const database = createTestDb()
-  insertUser(database, { id: 'usr_admin', role: 'admin', name: 'Avery Morgan' })
+test('status events are listed newest first with the actor name', async () => {
+  const database = await createTestDb()
+  await insertUser(database, { id: 'usr_admin', role: 'admin', name: 'Avery Morgan' })
 
-  recordStatusEvent(database, {
+  await recordStatusEvent(database, {
     entityType: 'user',
     entityId: 'usr_expert',
     fromStatus: null,
@@ -69,7 +66,7 @@ test('status events are listed newest first with the actor name', () => {
     actorId: null,
     now: '2026-01-01T00:00:00.000Z',
   })
-  recordStatusEvent(database, {
+  await recordStatusEvent(database, {
     entityType: 'user',
     entityId: 'usr_expert',
     fromStatus: 'pending',
@@ -77,7 +74,7 @@ test('status events are listed newest first with the actor name', () => {
     actorId: 'usr_admin',
     now: '2026-01-02T00:00:00.000Z',
   })
-  recordStatusEvent(database, {
+  await recordStatusEvent(database, {
     entityType: 'task',
     entityId: 'tsk_other',
     fromStatus: null,
@@ -86,7 +83,7 @@ test('status events are listed newest first with the actor name', () => {
     now: '2026-01-03T00:00:00.000Z',
   })
 
-  const events = listStatusEvents(database, 'user', 'usr_expert')
+  const events = await listStatusEvents(database, 'user', 'usr_expert')
 
   assert.equal(events.length, 2)
   assert.equal(events[0].to_status, 'active')

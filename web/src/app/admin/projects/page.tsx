@@ -3,7 +3,7 @@ import Link from 'next/link'
 import { Badge, Card, EmptyState, Field, buttonClass, inputClass } from '@/components/ui'
 import { createProjectAction, deleteProjectAction, updateProjectAction } from '@/lib/actions'
 import { requireAdmin } from '@/lib/auth'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll } from '@/lib/db'
 import { formatDateTime } from '@/lib/format'
 import type { ProjectRow } from '@/lib/types'
 
@@ -15,15 +15,14 @@ export default async function AdminProjectsPage() {
   await requireAdmin()
   const database = await getDb()
 
-  const projects = database
-    .prepare(
-      `SELECT p.id, p.name, p.client, p.status, p.created_at, p.updated_at,
-              (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id) AS task_count,
-              (SELECT COUNT(*) FROM rubric_criteria c WHERE c.project_id = p.id) AS criterion_count
-       FROM projects p
-       ORDER BY CASE p.status WHEN 'active' THEN 0 ELSE 1 END, p.name`,
-    )
-    .all() as unknown as ProjectListRow[]
+  const projects = await queryAll<ProjectListRow>(
+    database,
+    `SELECT p.id, p.name, p.client, p.status, p.created_at, p.updated_at,
+            (SELECT COUNT(*)::int FROM tasks t WHERE t.project_id = p.id) AS task_count,
+            (SELECT COUNT(*)::int FROM rubric_criteria c WHERE c.project_id = p.id) AS criterion_count
+     FROM projects p
+     ORDER BY CASE p.status WHEN 'active' THEN 0 ELSE 1 END, p.name`,
+  )
 
   return (
     <div>

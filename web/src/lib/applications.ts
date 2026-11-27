@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
 
+import { queryAll, queryOne, TransactionAbort, type Db, type DbExecutor } from './db-types'
 import { recordStatusEvent } from './history'
 import type { ApplicationStatus, TaskStatus, UserStatus } from './types'
 
@@ -15,23 +15,25 @@ function invalid(error: string): { ok: false; error: string } {
 }
 
 /** Declines every still-pending application for a task, with an audit event each. */
-export function closePendingApplications(
-  database: DatabaseSync,
+export async function closePendingApplications(
+  database: DbExecutor,
   taskId: string,
   reviewerId: string,
   note: string,
   now = new Date().toISOString(),
-): void {
-  const pending = database
-    .prepare("SELECT id FROM task_applications WHERE task_id = ? AND status = 'pending'")
-    .all(taskId) as Array<{ id: string }>
-
-  const update = database.prepare(
-    "UPDATE task_applications SET status = 'declined', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'",
+): Promise<void> {
+  const pending = await queryAll<{ id: string }>(
+    database,
+    "SELECT id FROM task_applications WHERE task_id = $1 AND status = 'pending'",
+    [taskId],
   )
+
   for (const application of pending) {
-    update.run(reviewerId, now, application.id)
-    recordStatusEvent(database, {
+    await database.query(
+      "UPDATE task_applications SET status = 'declined', reviewed_by = $1, reviewed_at = $2 WHERE id = $3 AND status = 'pending'",
+      [reviewerId, now, application.id],
+    )
+    await recordStatusEvent(database, {
       entityType: 'task_application',
       entityId: application.id,
       fromStatus: 'pending',
@@ -44,47 +46,50 @@ export function closePendingApplications(
 }
 
 /** An active expert applies to an unassigned task in an active project. */
-export function applyForTask(
-  database: DatabaseSync,
+export async function applyForTask(
+  database: DbExecutor,
   input: { taskId: string; expertId: string; message: string; now?: string },
-): ApplicationOutcome {
+): Promise<ApplicationOutcome> {
   const now = input.now ?? new Date().toISOString()
   const message = input.message.trim()
   if (message.length > MESSAGE_LIMIT) return invalid('Keep your application note within 1000 characters.')
 
-  const task = database
-    .prepare(
-      `SELECT t.id, t.status, p.status AS project_status
-       FROM tasks t JOIN projects p ON p.id = t.project_id
-       WHERE t.id = ?`,
-    )
-    .get(input.taskId) as { id: string; status: TaskStatus; project_status: string } | undefined
+  const task = await queryOne<{ id: string; status: TaskStatus; project_status: string }>(
+    database,
+    `SELECT t.id, t.status, p.status AS project_status
+     FROM tasks t JOIN projects p ON p.id = t.project_id
+     WHERE t.id = $1`,
+    [input.taskId],
+  )
 
   if (!task) return invalid('That task could not be found.')
   if (task.project_status !== 'active') return invalid('That project is not accepting applications.')
   if (task.status !== 'unassigned') return invalid('That task is already assigned.')
 
-  const expert = database
-    .prepare("SELECT id FROM users WHERE id = ? AND role = 'expert' AND status = 'active'")
-    .get(input.expertId)
+  const expert = await queryOne(
+    database,
+    "SELECT id FROM users WHERE id = $1 AND role = 'expert' AND status = 'active'",
+    [input.expertId],
+  )
   if (!expert) return invalid('Only active experts can apply for tasks.')
 
-  const existing = database
-    .prepare('SELECT id, status FROM task_applications WHERE task_id = ? AND expert_id = ?')
-    .get(input.taskId, input.expertId) as { id: string; status: ApplicationStatus } | undefined
+  const existing = await queryOne<{ id: string; status: ApplicationStatus }>(
+    database,
+    'SELECT id, status FROM task_applications WHERE task_id = $1 AND expert_id = $2',
+    [input.taskId, input.expertId],
+  )
 
   if (existing?.status === 'pending') return invalid('You have already applied for this task.')
   if (existing?.status === 'approved') return invalid('You are already assigned to this task.')
 
   if (existing) {
-    database
-      .prepare(
-        `UPDATE task_applications
-         SET status = 'pending', message = ?, reviewed_by = NULL, reviewed_at = NULL, created_at = ?
-         WHERE id = ?`,
-      )
-      .run(message, now, existing.id)
-    recordStatusEvent(database, {
+    await database.query(
+      `UPDATE task_applications
+       SET status = 'pending', message = $1, reviewed_by = NULL, reviewed_at = NULL, created_at = $2
+       WHERE id = $3`,
+      [message, now, existing.id],
+    )
+    await recordStatusEvent(database, {
       entityType: 'task_application',
       entityId: existing.id,
       fromStatus: 'declined',
@@ -97,13 +102,12 @@ export function applyForTask(
   }
 
   const applicationId = `app_${randomUUID()}`
-  database
-    .prepare(
-      `INSERT INTO task_applications (id, task_id, expert_id, message, status, created_at)
-       VALUES (?, ?, ?, ?, 'pending', ?)`,
-    )
-    .run(applicationId, input.taskId, input.expertId, message, now)
-  recordStatusEvent(database, {
+  await database.query(
+    `INSERT INTO task_applications (id, task_id, expert_id, message, status, created_at)
+     VALUES ($1, $2, $3, $4, 'pending', $5)`,
+    [applicationId, input.taskId, input.expertId, message, now],
+  )
+  await recordStatusEvent(database, {
     entityType: 'task_application',
     entityId: applicationId,
     fromStatus: null,
@@ -130,24 +134,24 @@ type ReviewRow = {
  * applications; declining leaves the task open. Both only work while the task is
  * still unassigned and the application is pending.
  */
-export function reviewApplication(
-  database: DatabaseSync,
+export async function reviewApplication(
+  database: Db,
   input: { applicationId: string; decision: string; reviewerId: string; now?: string },
-): ApplicationOutcome {
+): Promise<ApplicationOutcome> {
   if (input.decision !== 'approve' && input.decision !== 'decline') {
     return invalid('That application decision is not valid.')
   }
 
-  const application = database
-    .prepare(
-      `SELECT a.id, a.task_id, a.expert_id, a.status AS application_status,
-              t.status AS task_status, u.status AS expert_status
-       FROM task_applications a
-       JOIN tasks t ON t.id = a.task_id
-       JOIN users u ON u.id = a.expert_id
-       WHERE a.id = ?`,
-    )
-    .get(input.applicationId) as ReviewRow | undefined
+  const application = await queryOne<ReviewRow>(
+    database,
+    `SELECT a.id, a.task_id, a.expert_id, a.status AS application_status,
+            t.status AS task_status, u.status AS expert_status
+     FROM task_applications a
+     JOIN tasks t ON t.id = a.task_id
+     JOIN users u ON u.id = a.expert_id
+     WHERE a.id = $1`,
+    [input.applicationId],
+  )
 
   if (!application) return invalid('That application could not be found.')
   if (application.application_status !== 'pending') return invalid('That application was already reviewed.')
@@ -155,12 +159,11 @@ export function reviewApplication(
   const now = input.now ?? new Date().toISOString()
 
   if (input.decision === 'decline') {
-    database
-      .prepare(
-        "UPDATE task_applications SET status = 'declined', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'",
-      )
-      .run(input.reviewerId, now, application.id)
-    recordStatusEvent(database, {
+    await database.query(
+      "UPDATE task_applications SET status = 'declined', reviewed_by = $1, reviewed_at = $2 WHERE id = $3 AND status = 'pending'",
+      [input.reviewerId, now, application.id],
+    )
+    await recordStatusEvent(database, {
       entityType: 'task_application',
       entityId: application.id,
       fromStatus: 'pending',
@@ -179,45 +182,53 @@ export function reviewApplication(
     return invalid('That expert is no longer active, so the task cannot be assigned to them.')
   }
 
-  database.exec('BEGIN IMMEDIATE')
   try {
-    const assigned = database
-      .prepare("UPDATE tasks SET assignee_id = ?, status = 'assigned' WHERE id = ? AND status = 'unassigned'")
-      .run(application.expert_id, application.task_id)
-    const approved = database
-      .prepare(
-        "UPDATE task_applications SET status = 'approved', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'",
+    await database.transaction(async (tx) => {
+      const assigned = await tx.query(
+        "UPDATE tasks SET assignee_id = $1, status = 'assigned' WHERE id = $2 AND status = 'unassigned'",
+        [application.expert_id, application.task_id],
       )
-      .run(input.reviewerId, now, application.id)
+      const approved = await tx.query(
+        "UPDATE task_applications SET status = 'approved', reviewed_by = $1, reviewed_at = $2 WHERE id = $3 AND status = 'pending'",
+        [input.reviewerId, now, application.id],
+      )
 
-    if (Number(assigned.changes) !== 1 || Number(approved.changes) !== 1) {
-      database.exec('ROLLBACK')
-      return invalid('That task changed while you were reviewing applications. Reload and try again.')
-    }
+      if (assigned.rowCount !== 1 || approved.rowCount !== 1) {
+        throw new TransactionAbort(
+          invalid('That task changed while you were reviewing applications. Reload and try again.'),
+        )
+      }
 
-    recordStatusEvent(database, {
-      entityType: 'task_application',
-      entityId: application.id,
-      fromStatus: 'pending',
-      toStatus: 'approved',
-      actorId: input.reviewerId,
-      note: 'Application approved.',
-      now,
+      await recordStatusEvent(tx, {
+        entityType: 'task_application',
+        entityId: application.id,
+        fromStatus: 'pending',
+        toStatus: 'approved',
+        actorId: input.reviewerId,
+        note: 'Application approved.',
+        now,
+      })
+      await recordStatusEvent(tx, {
+        entityType: 'task',
+        entityId: application.task_id,
+        fromStatus: 'unassigned',
+        toStatus: 'assigned',
+        actorId: input.reviewerId,
+        note: 'Assigned through an expert application.',
+        now,
+      })
+      await closePendingApplications(
+        tx,
+        application.task_id,
+        input.reviewerId,
+        'Task assigned to another applicant.',
+        now,
+      )
     })
-    recordStatusEvent(database, {
-      entityType: 'task',
-      entityId: application.task_id,
-      fromStatus: 'unassigned',
-      toStatus: 'assigned',
-      actorId: input.reviewerId,
-      note: 'Assigned through an expert application.',
-      now,
-    })
-    closePendingApplications(database, application.task_id, input.reviewerId, 'Task assigned to another applicant.', now)
-
-    database.exec('COMMIT')
   } catch (error) {
-    database.exec('ROLLBACK')
+    if (error instanceof TransactionAbort) {
+      return error.outcome as ApplicationOutcome
+    }
     throw error
   }
 

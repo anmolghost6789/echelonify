@@ -2,7 +2,7 @@ import Link from 'next/link'
 
 import { Badge, Card, EmptyState } from '@/components/ui'
 import { requireExpert } from '@/lib/auth'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll } from '@/lib/db'
 import { formatDate, formatMoney } from '@/lib/format'
 import type { ApplicationStatus, PortalTaskRow } from '@/lib/types'
 
@@ -22,29 +22,29 @@ export default async function PortalTasksPage() {
   const user = await requireExpert()
   const database = await getDb()
 
-  const tasks = database
-    .prepare(
-      `SELECT t.*, p.name AS project_name, p.client,
-              s.id AS submission_id, s.status AS submission_status, s.review_note
-       FROM tasks t
-       JOIN projects p ON p.id = t.project_id
-       LEFT JOIN submissions s ON s.task_id = t.id
-       WHERE t.assignee_id = ?
-       ORDER BY t.created_at DESC`,
-    )
-    .all(user.id) as unknown as PortalTaskRow[]
+  const tasks = await queryAll<PortalTaskRow>(
+    database,
+    `SELECT t.*, p.name AS project_name, p.client,
+            s.id AS submission_id, s.status AS submission_status, s.review_note
+     FROM tasks t
+     JOIN projects p ON p.id = t.project_id
+     LEFT JOIN submissions s ON s.task_id = t.id
+     WHERE t.assignee_id = $1
+     ORDER BY t.created_at DESC`,
+    [user.id],
+  )
 
-  const openTasks = database
-    .prepare(
-      `SELECT t.id, t.title, t.domain, t.due_at, t.rate_cents, p.name AS project_name,
-              a.status AS application_status
-       FROM tasks t
-       JOIN projects p ON p.id = t.project_id
-       LEFT JOIN task_applications a ON a.task_id = t.id AND a.expert_id = ?
-       WHERE t.status = 'unassigned' AND p.status = 'active'
-       ORDER BY t.due_at IS NULL, t.due_at ASC`,
-    )
-    .all(user.id) as unknown as OpenTaskRow[]
+  const openTasks = await queryAll<OpenTaskRow>(
+    database,
+    `SELECT t.id, t.title, t.domain, t.due_at, t.rate_cents, p.name AS project_name,
+            a.status AS application_status
+     FROM tasks t
+     JOIN projects p ON p.id = t.project_id
+     LEFT JOIN task_applications a ON a.task_id = t.id AND a.expert_id = $1
+     WHERE t.status = 'unassigned' AND p.status = 'active'
+     ORDER BY t.due_at ASC NULLS LAST`,
+    [user.id],
+  )
 
   return (
     <div>

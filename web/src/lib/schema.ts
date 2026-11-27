@@ -1,7 +1,7 @@
 export const BASE_SCHEMA = `
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    email TEXT NOT NULL,
     password_hash TEXT NOT NULL,
     name TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('admin', 'expert')),
@@ -9,11 +9,12 @@ export const BASE_SCHEMA = `
       CHECK (status IN ('pending', 'active', 'suspended', 'rejected')),
     created_at TEXT NOT NULL
   );
+  CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower ON users (LOWER(email));
 
   CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL,
+    expires_at BIGINT NOT NULL,
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS sessions_user_id ON sessions(user_id);
@@ -54,7 +55,7 @@ export const BASE_SCHEMA = `
     task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
     expert_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     summary TEXT NOT NULL,
-    hours REAL NOT NULL DEFAULT 0,
+    hours DOUBLE PRECISION NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'submitted'
       CHECK (status IN ('submitted', 'approved', 'changes_requested')),
     review_note TEXT,

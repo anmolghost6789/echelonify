@@ -3,7 +3,7 @@ import Link from 'next/link'
 import { Badge, Card, EmptyState, Stat, buttonClass } from '@/components/ui'
 import { setExpertStatusAction } from '@/lib/actions'
 import { requireAdmin } from '@/lib/auth'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll, queryOne } from '@/lib/db'
 import { formatDateTime, formatMoney } from '@/lib/format'
 
 export const metadata = { title: 'Admin' }
@@ -12,67 +12,67 @@ export default async function AdminPage() {
   await requireAdmin()
   const database = await getDb()
 
-  const expertCounts = database
-    .prepare(
-      `SELECT
-         SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
-         SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active
-       FROM users WHERE role = 'expert'`,
-    )
-    .get() as { pending: number | null; active: number | null }
+  const expertCounts = (await queryOne<{ pending: number | null; active: number | null }>(
+    database,
+    `SELECT
+       SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END)::int AS pending,
+       SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END)::int AS active
+     FROM users WHERE role = 'expert'`,
+  )) ?? { pending: 0, active: 0 }
 
-  const taskCounts = database
-    .prepare(
-      `SELECT
-         SUM(CASE WHEN status = 'unassigned' THEN 1 ELSE 0 END) AS unassigned,
-         SUM(CASE WHEN status = 'assigned' THEN 1 ELSE 0 END) AS assigned,
-         SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END) AS submitted,
-         SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved
-       FROM tasks`,
-    )
-    .get() as { unassigned: number | null; assigned: number | null; submitted: number | null; approved: number | null }
+  const taskCounts = (await queryOne<{
+    unassigned: number | null
+    assigned: number | null
+    submitted: number | null
+    approved: number | null
+  }>(
+    database,
+    `SELECT
+       SUM(CASE WHEN status = 'unassigned' THEN 1 ELSE 0 END)::int AS unassigned,
+       SUM(CASE WHEN status = 'assigned' THEN 1 ELSE 0 END)::int AS assigned,
+       SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END)::int AS submitted,
+       SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END)::int AS approved
+     FROM tasks`,
+  )) ?? { unassigned: 0, assigned: 0, submitted: 0, approved: 0 }
 
-  const exposure = database
-    .prepare(
-      `SELECT COALESCE(ROUND(SUM(s.hours * t.rate_cents)), 0) AS cents
-       FROM submissions s JOIN tasks t ON t.id = s.task_id
-       WHERE s.status = 'approved'`,
-    )
-    .get() as { cents: number }
+  const exposure = (await queryOne<{ cents: number }>(
+    database,
+    `SELECT COALESCE(ROUND(SUM(s.hours * t.rate_cents)::numeric)::double precision, 0) AS cents
+     FROM submissions s JOIN tasks t ON t.id = s.task_id
+     WHERE s.status = 'approved'`,
+  )) ?? { cents: 0 }
 
-  const pendingExperts = database
-    .prepare(
-      `SELECT u.id, u.name, u.email, u.created_at, p.headline, p.domains
-       FROM users u LEFT JOIN expert_profiles p ON p.user_id = u.id
-       WHERE u.role = 'expert' AND u.status = 'pending'
-       ORDER BY u.created_at ASC`,
-    )
-    .all() as unknown as Array<{
+  const pendingExperts = await queryAll<{
     id: string
     name: string
     email: string
     created_at: string
     headline: string | null
     domains: string | null
-  }>
+  }>(
+    database,
+    `SELECT u.id, u.name, u.email, u.created_at, p.headline, p.domains
+     FROM users u LEFT JOIN expert_profiles p ON p.user_id = u.id
+     WHERE u.role = 'expert' AND u.status = 'pending'
+     ORDER BY u.created_at ASC`,
+  )
 
-  const reviewQueue = database
-    .prepare(
-      `SELECT s.id, s.created_at, s.hours, t.title, t.rate_cents, u.name AS expert_name
-       FROM submissions s
-       JOIN tasks t ON t.id = s.task_id
-       JOIN users u ON u.id = s.expert_id
-       WHERE s.status = 'submitted'
-       ORDER BY s.created_at ASC`,
-    )
-    .all() as unknown as Array<{
+  const reviewQueue = await queryAll<{
     id: string
     created_at: string
     hours: number
     title: string
     rate_cents: number
     expert_name: string
-  }>
+  }>(
+    database,
+    `SELECT s.id, s.created_at, s.hours, t.title, t.rate_cents, u.name AS expert_name
+     FROM submissions s
+     JOIN tasks t ON t.id = s.task_id
+     JOIN users u ON u.id = s.expert_id
+     WHERE s.status = 'submitted'
+     ORDER BY s.created_at ASC`,
+  )
 
   return (
     <div>

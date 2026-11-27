@@ -1,7 +1,7 @@
 import { Badge, Card, buttonClass } from '@/components/ui'
 import { setExpertStatusAction } from '@/lib/actions'
 import { requireAdmin } from '@/lib/auth'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll } from '@/lib/db'
 import { formatDate, formatDateTime, formatMoney } from '@/lib/format'
 import type { UserStatus } from '@/lib/types'
 
@@ -25,30 +25,29 @@ export default async function AdminExpertsPage() {
   await requireAdmin()
   const database = await getDb()
 
-  const experts = database
-    .prepare(
-      `SELECT u.id, u.name, u.email, u.status, u.created_at,
-              p.headline, p.domains, p.rate_cents,
-              e.to_status AS last_to_status, e.created_at AS last_event_at, actor.name AS last_actor
-       FROM users u
-       LEFT JOIN expert_profiles p ON p.user_id = u.id
-       LEFT JOIN status_events e ON e.id = (
-         SELECT id FROM status_events
-         WHERE entity_type = 'user' AND entity_id = u.id
-         ORDER BY created_at DESC, rowid DESC
-         LIMIT 1
-       )
-       LEFT JOIN users actor ON actor.id = e.actor_id
-       WHERE u.role = 'expert'
-       ORDER BY CASE u.status
-                  WHEN 'pending' THEN 0
-                  WHEN 'active' THEN 1
-                  WHEN 'suspended' THEN 2
-                  ELSE 3
-                END,
-                u.name ASC`,
-    )
-    .all() as unknown as ExpertDirectoryRow[]
+  const experts = await queryAll<ExpertDirectoryRow>(
+    database,
+    `SELECT u.id, u.name, u.email, u.status, u.created_at,
+            p.headline, p.domains, p.rate_cents,
+            e.to_status AS last_to_status, e.created_at AS last_event_at, actor.name AS last_actor
+     FROM users u
+     LEFT JOIN expert_profiles p ON p.user_id = u.id
+     LEFT JOIN status_events e ON e.id = (
+       SELECT id FROM status_events
+       WHERE entity_type = 'user' AND entity_id = u.id
+       ORDER BY created_at DESC, seq DESC
+       LIMIT 1
+     )
+     LEFT JOIN users actor ON actor.id = e.actor_id
+     WHERE u.role = 'expert'
+     ORDER BY CASE u.status
+                WHEN 'pending' THEN 0
+                WHEN 'active' THEN 1
+                WHEN 'suspended' THEN 2
+                ELSE 3
+              END,
+              u.name ASC`,
+  )
 
   return (
     <div>

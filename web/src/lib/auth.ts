@@ -28,7 +28,7 @@ export function getCurrentUser(): Promise<SessionUser | null> {
 
 export async function createSession(userId: string): Promise<void> {
   const database = await getDb()
-  const { token, expiresAt } = createSessionRecord(database, userId, Date.now(), SESSION_DURATION_MS)
+  const { token, expiresAt } = await createSessionRecord(database, userId, Date.now(), SESSION_DURATION_MS)
 
   const store = await cookies()
   store.set(SESSION_COOKIE_NAME, token, {
@@ -45,7 +45,7 @@ export async function destroySession(): Promise<void> {
   const token = store.get(SESSION_COOKIE_NAME)?.value
   if (token) {
     const database = await getDb()
-    deleteSessionRecord(database, token)
+    await deleteSessionRecord(database, token)
   }
   store.delete(SESSION_COOKIE_NAME)
 }

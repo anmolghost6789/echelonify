@@ -6,9 +6,9 @@ import { hashPassword } from './password'
 import { createTestDb, insertUser } from './test-support'
 
 test('an active account authenticates with normalised email and password', async () => {
-  const database = createTestDb()
+  const database = await createTestDb()
   const passwordHash = await hashPassword('echelonify-expert')
-  insertUser(database, {
+  await insertUser(database, {
     id: 'usr_expert',
     email: 'expert@echelonify.test',
     passwordHash,
@@ -26,9 +26,9 @@ test('an active account authenticates with normalised email and password', async
 })
 
 test('unknown email and wrong password return the same error', async () => {
-  const database = createTestDb()
+  const database = await createTestDb()
   const passwordHash = await hashPassword('echelonify-expert')
-  insertUser(database, { id: 'usr_expert', email: 'expert@echelonify.test', passwordHash })
+  await insertUser(database, { id: 'usr_expert', email: 'expert@echelonify.test', passwordHash })
 
   const wrongPassword = await authenticate(database, 'expert@echelonify.test', 'echelonify-admin')
   const unknownEmail = await authenticate(database, 'nobody@echelonify.test', 'echelonify-expert')
@@ -42,9 +42,9 @@ test('unknown email and wrong password return the same error', async () => {
 })
 
 test('a pending application cannot sign in even with the right password', async () => {
-  const database = createTestDb()
+  const database = await createTestDb()
   const passwordHash = await hashPassword('echelonify-pending')
-  insertUser(database, {
+  await insertUser(database, {
     id: 'usr_pending',
     email: 'pending@echelonify.test',
     passwordHash,
@@ -58,9 +58,9 @@ test('a pending application cannot sign in even with the right password', async 
 })
 
 test('a suspended account cannot sign in even with the right password', async () => {
-  const database = createTestDb()
+  const database = await createTestDb()
   const passwordHash = await hashPassword('echelonify-expert')
-  insertUser(database, {
+  await insertUser(database, {
     id: 'usr_suspended',
     email: 'suspended@echelonify.test',
     passwordHash,
@@ -74,9 +74,9 @@ test('a suspended account cannot sign in even with the right password', async ()
 })
 
 test('a rejected application cannot sign in even with the right password', async () => {
-  const database = createTestDb()
+  const database = await createTestDb()
   const passwordHash = await hashPassword('echelonify-applicant')
-  insertUser(database, {
+  await insertUser(database, {
     id: 'usr_rejected',
     email: 'rejected@echelonify.test',
     passwordHash,
@@ -90,7 +90,7 @@ test('a rejected application cannot sign in even with the right password', async
 })
 
 test('empty credentials are rejected before any lookup', async () => {
-  const database = createTestDb()
+  const database = await createTestDb()
 
   assert.deepEqual(await authenticate(database, '', ''), {
     ok: false,

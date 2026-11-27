@@ -1,5 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite'
-
+import { queryOne, type DbExecutor } from './db-types'
 import { hashPassword, verifyPassword } from './password'
 import { signInProblem } from './permissions'
 import type { Role, SessionUser, UserStatus } from './types'
@@ -24,7 +23,7 @@ function getDummyHash(): Promise<string> {
 }
 
 export async function authenticate(
-  database: DatabaseSync,
+  database: DbExecutor,
   email: string,
   password: string,
 ): Promise<AuthenticationResult> {
@@ -33,9 +32,11 @@ export async function authenticate(
     return { ok: false, error: 'Enter your email and password.' }
   }
 
-  const user = database
-    .prepare('SELECT id, email, password_hash, name, role, status FROM users WHERE email = ?')
-    .get(normalizedEmail) as CredentialRow | undefined
+  const user = await queryOne<CredentialRow>(
+    database,
+    'SELECT id, email, password_hash, name, role, status FROM users WHERE LOWER(email) = LOWER($1)',
+    [normalizedEmail],
+  )
 
   const valid = await verifyPassword(password, user?.password_hash ?? (await getDummyHash()))
 

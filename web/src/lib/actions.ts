@@ -1,7 +1,6 @@
 'use server'
 
 import { randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
 
 import { revalidatePath } from 'next/cache'
 import { redirect } from 'next/navigation'
@@ -17,7 +16,7 @@ import {
   updateProject,
 } from './catalog'
 import { authenticate } from './credentials'
-import { getDb, isUniqueConstraintError } from './db'
+import { getDb, isUniqueConstraintError, queryOne, type DbExecutor } from './db'
 import { archiveSubmissionRevision, recordStatusEvent } from './history'
 import { hashPassword } from './password'
 import { canAssignTask, canSubmitTest, canTransitionExpertStatus } from './permissions'
@@ -55,11 +54,11 @@ export async function signInAction(formData: FormData): Promise<void> {
   if (!email || !password) fail('/signin', 'Enter your email and password.', next)
 
   const database = await getDb()
-  purgeStaleRateLimits(database, SIGN_IN_WINDOW_MS * 6)
-  deleteExpiredSessions(database)
+  await purgeStaleRateLimits(database, SIGN_IN_WINDOW_MS * 6)
+  await deleteExpiredSessions(database)
 
   const limitKey = `signin:${await clientKey()}:${email}`
-  const verdict = consumeRateLimit(database, limitKey, {
+  const verdict = await consumeRateLimit(database, limitKey, {
     limit: SIGN_IN_LIMIT,
     windowMs: SIGN_IN_WINDOW_MS,
   })
@@ -70,7 +69,7 @@ export async function signInAction(formData: FormData): Promise<void> {
   const result = await authenticate(database, email, password)
   if (!result.ok) fail('/signin', result.error, next)
 
-  clearRateLimit(database, limitKey)
+  await clearRateLimit(database, limitKey)
   await createSession(result.user.id)
   redirect(next || (result.user.role === 'admin' ? '/admin' : '/portal'))
 }
@@ -101,7 +100,7 @@ export async function applyAction(formData: FormData): Promise<void> {
   }
 
   const database = await getDb()
-  const verdict = consumeRateLimit(database, `apply:${await clientKey()}`, {
+  const verdict = await consumeRateLimit(database, `apply:${await clientKey()}`, {
     limit: APPLY_LIMIT,
     windowMs: APPLY_WINDOW_MS,
   })
@@ -109,7 +108,7 @@ export async function applyAction(formData: FormData): Promise<void> {
     fail('/apply', `Too many applications from this network. Try again in ${minutesUntil(verdict.retryAfterMs)} minutes.`)
   }
 
-  const existing = database.prepare('SELECT id FROM users WHERE email = ?').get(email)
+  const existing = await queryOne(database, 'SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [email])
   if (existing) {
     fail('/apply', 'An account with that email already exists. Try signing in instead.')
   }
@@ -118,45 +117,44 @@ export async function applyAction(formData: FormData): Promise<void> {
   const userId = randomUUID()
   const passwordHash = await hashPassword(password)
 
-  database.exec('BEGIN IMMEDIATE')
   try {
-    database
-      .prepare(
+    await database.transaction(async (tx) => {
+      await tx.query(
         `INSERT INTO users (id, email, password_hash, name, role, status, created_at)
-         VALUES (?, ?, ?, ?, 'expert', 'pending', ?)`,
+         VALUES ($1, $2, $3, $4, 'expert', 'pending', $5)`,
+        [userId, email, passwordHash, name, now],
       )
-      .run(userId, email, passwordHash, name, now)
-    database
-      .prepare(
+      await tx.query(
         `INSERT INTO expert_profiles (user_id, headline, domains, rate_cents, created_at)
-         VALUES (?, ?, ?, 0, ?)`,
+         VALUES ($1, $2, $3, 0, $4)`,
+        [userId, headline, domains, now],
       )
-      .run(userId, headline, domains, now)
-    recordStatusEvent(database, {
-      entityType: 'user',
-      entityId: userId,
-      fromStatus: null,
-      toStatus: 'pending',
-      actorId: null,
-      note: 'Application submitted.',
-      now,
+      await recordStatusEvent(tx, {
+        entityType: 'user',
+        entityId: userId,
+        fromStatus: null,
+        toStatus: 'pending',
+        actorId: null,
+        note: 'Application submitted.',
+        now,
+      })
     })
   } catch (error) {
-    database.exec('ROLLBACK')
     if (isUniqueConstraintError(error)) {
       fail('/apply', 'An account with that email already exists. Try signing in instead.')
     }
     throw error
   }
-  database.exec('COMMIT')
 
   redirect('/apply?submitted=1')
 }
 
-function assignmentProblem(database: DatabaseSync, assigneeId: string): string | null {
-  const row = database
-    .prepare("SELECT id FROM users WHERE id = ? AND role = 'expert' AND status = 'active'")
-    .get(assigneeId)
+async function assignmentProblem(database: DbExecutor, assigneeId: string): Promise<string | null> {
+  const row = await queryOne(
+    database,
+    "SELECT id FROM users WHERE id = $1 AND role = 'expert' AND status = 'active'",
+    [assigneeId],
+  )
   return row ? null : 'Tasks can only be assigned to an active expert.'
 }
 
@@ -169,27 +167,31 @@ export async function setExpertStatusAction(formData: FormData): Promise<void> {
   }
 
   const database = await getDb()
-  const current = database
-    .prepare("SELECT id, status FROM users WHERE id = ? AND role = 'expert'")
-    .get(userId) as { id: string; status: UserStatus } | undefined
+  const current = await queryOne<{ id: string; status: UserStatus }>(
+    database,
+    "SELECT id, status FROM users WHERE id = $1 AND role = 'expert'",
+    [userId],
+  )
   if (!current) fail('/admin/experts', 'That expert could not be found.')
 
   const transition = canTransitionExpertStatus(current.status, status)
   if (!transition.ok) fail('/admin/experts', transition.error)
 
   const now = new Date().toISOString()
-  database.prepare("UPDATE users SET status = ? WHERE id = ? AND role = 'expert'").run(status, userId)
-  recordStatusEvent(database, {
-    entityType: 'user',
-    entityId: userId,
-    fromStatus: current.status,
-    toStatus: status,
-    actorId: admin.id,
-    now,
+  await database.transaction(async (tx) => {
+    await tx.query("UPDATE users SET status = $1 WHERE id = $2 AND role = 'expert'", [status, userId])
+    await recordStatusEvent(tx, {
+      entityType: 'user',
+      entityId: userId,
+      fromStatus: current.status,
+      toStatus: status,
+      actorId: admin.id,
+      now,
+    })
+    if (status !== 'active') {
+      await deleteSessionsForUser(tx, userId)
+    }
   })
-  if (status !== 'active') {
-    deleteSessionsForUser(database, userId)
-  }
 
   revalidatePath('/admin')
   revalidatePath('/admin/experts')
@@ -219,11 +221,11 @@ export async function createTaskAction(formData: FormData): Promise<void> {
   }
 
   const database = await getDb()
-  const project = database.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)
+  const project = await queryOne(database, 'SELECT id FROM projects WHERE id = $1', [projectId])
   if (!project) fail('/admin/tasks', 'Choose an existing project.')
 
   if (assigneeId) {
-    const problem = assignmentProblem(database, assigneeId)
+    const problem = await assignmentProblem(database, assigneeId)
     if (problem) fail('/admin/tasks', problem)
   }
 
@@ -237,14 +239,11 @@ export async function createTaskAction(formData: FormData): Promise<void> {
     .filter(Boolean)
     .slice(0, 20)
 
-  database.exec('BEGIN IMMEDIATE')
-  try {
-    database
-      .prepare(
-        `INSERT INTO tasks (id, project_id, title, domain, brief, status, assignee_id, rate_cents, due_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
+  await database.transaction(async (tx) => {
+    await tx.query(
+      `INSERT INTO tasks (id, project_id, title, domain, brief, status, assignee_id, rate_cents, due_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
         taskId,
         projectId,
         title,
@@ -255,16 +254,17 @@ export async function createTaskAction(formData: FormData): Promise<void> {
         Math.round(rate * 100),
         dueDate ? dueDate.toISOString() : null,
         now,
-      )
-
-    const insertTest = database.prepare(
-      `INSERT INTO task_tests (id, task_id, title, input, position, created_at) VALUES (?, ?, ?, '', ?, ?)`,
+      ],
     )
+
     for (const [index, testTitle] of (testTitles.length > 0 ? testTitles : [title]).entries()) {
-      insertTest.run(`tst_${randomUUID()}`, taskId, testTitle, index, now)
+      await tx.query(
+        `INSERT INTO task_tests (id, task_id, title, input, position, created_at) VALUES ($1, $2, $3, '', $4, $5)`,
+        [`tst_${randomUUID()}`, taskId, testTitle, index, now],
+      )
     }
 
-    recordStatusEvent(database, {
+    await recordStatusEvent(tx, {
       entityType: 'task',
       entityId: taskId,
       fromStatus: null,
@@ -272,11 +272,7 @@ export async function createTaskAction(formData: FormData): Promise<void> {
       actorId: admin.id,
       now,
     })
-    database.exec('COMMIT')
-  } catch (error) {
-    database.exec('ROLLBACK')
-    throw error
-  }
+  })
 
   revalidatePath('/admin')
   revalidatePath('/admin/tasks')
@@ -293,26 +289,27 @@ export async function assignTaskAction(formData: FormData): Promise<void> {
   if (!taskId) fail('/admin/tasks', 'Choose a task to assign.')
 
   const database = await getDb()
-  const task = database.prepare('SELECT id, status FROM tasks WHERE id = ?').get(taskId) as
-    | { id: string; status: TaskStatus }
-    | undefined
+  const task = await queryOne<{ id: string; status: TaskStatus }>(
+    database,
+    'SELECT id, status FROM tasks WHERE id = $1',
+    [taskId],
+  )
   if (!task) fail('/admin/tasks', 'That task could not be found.')
 
   const assignment = canAssignTask(task)
   if (!assignment.ok) fail('/admin/tasks', assignment.error)
 
   if (assigneeId) {
-    const problem = assignmentProblem(database, assigneeId)
+    const problem = await assignmentProblem(database, assigneeId)
     if (problem) fail('/admin/tasks', problem)
   }
 
   const status: TaskStatus = assigneeId ? 'assigned' : 'unassigned'
   const now = new Date().toISOString()
 
-  database.exec('BEGIN IMMEDIATE')
-  try {
-    database.prepare('UPDATE tasks SET assignee_id = ?, status = ? WHERE id = ?').run(assigneeId, status, taskId)
-    recordStatusEvent(database, {
+  await database.transaction(async (tx) => {
+    await tx.query('UPDATE tasks SET assignee_id = $1, status = $2 WHERE id = $3', [assigneeId, status, taskId])
+    await recordStatusEvent(tx, {
       entityType: 'task',
       entityId: taskId,
       fromStatus: task.status,
@@ -321,13 +318,9 @@ export async function assignTaskAction(formData: FormData): Promise<void> {
       now,
     })
     if (assigneeId) {
-      closePendingApplications(database, taskId, admin.id, 'Task assigned directly by an administrator.', now)
+      await closePendingApplications(tx, taskId, admin.id, 'Task assigned directly by an administrator.', now)
     }
-    database.exec('COMMIT')
-  } catch (error) {
-    database.exec('ROLLBACK')
-    throw error
-  }
+  })
 
   revalidatePath('/admin')
   revalidatePath('/admin/tasks')
@@ -350,32 +343,28 @@ export async function submitTestAction(formData: FormData): Promise<void> {
   }
 
   const database = await getDb()
-  const task = database
-    .prepare('SELECT id, status, assignee_id FROM tasks WHERE id = ?')
-    .get(taskId) as { id: string; status: TaskStatus; assignee_id: string | null } | undefined
+  const task = await queryOne<{ id: string; status: TaskStatus; assignee_id: string | null }>(
+    database,
+    'SELECT id, status, assignee_id FROM tasks WHERE id = $1',
+    [taskId],
+  )
   if (!task || task.assignee_id !== user.id) {
     fail('/portal/tasks', 'That task is not assigned to you.')
   }
 
-  const test = database
-    .prepare('SELECT id FROM task_tests WHERE id = ? AND task_id = ?')
-    .get(testId, taskId)
+  const test = await queryOne(database, 'SELECT id FROM task_tests WHERE id = $1 AND task_id = $2', [testId, taskId])
   if (!test) fail(`/portal/tasks/${taskId}`, 'That test does not belong to this task.')
 
-  const previous = database
-    .prepare(
-      'SELECT id, summary, hours, status, review_note, created_at FROM submissions WHERE test_id = ?',
-    )
-    .get(testId) as
-    | {
-        id: string
-        summary: string
-        hours: number
-        status: SubmissionStatus
-        review_note: string | null
-        created_at: string
-      }
-    | undefined
+  const previous = await queryOne<{
+    id: string
+    summary: string
+    hours: number
+    status: SubmissionStatus
+    review_note: string | null
+    created_at: string
+  }>(database, 'SELECT id, summary, hours, status, review_note, created_at FROM submissions WHERE test_id = $1', [
+    testId,
+  ])
 
   const allowed = canSubmitTest(user, task, previous ?? null)
   if (!allowed.ok) fail(`/portal/tasks/${taskId}`, allowed.error)
@@ -383,30 +372,28 @@ export async function submitTestAction(formData: FormData): Promise<void> {
   const now = new Date().toISOString()
   const submissionId = previous?.id ?? randomUUID()
 
-  database.exec('BEGIN IMMEDIATE')
-  try {
+  await database.transaction(async (tx) => {
     if (previous) {
-      archiveSubmissionRevision(database, previous, now)
+      await archiveSubmissionRevision(tx, previous, now)
     }
 
-    database
-      .prepare(
-        `INSERT INTO submissions (id, task_id, test_id, expert_id, summary, hours, status, review_note, created_at, reviewed_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'submitted', NULL, ?, NULL)
-         ON CONFLICT(test_id) DO UPDATE SET
-           summary = excluded.summary,
-           hours = excluded.hours,
-           status = 'submitted',
-           review_note = NULL,
-           created_at = excluded.created_at,
-           reviewed_at = NULL,
-           reviewed_by = NULL`,
-      )
-      .run(submissionId, taskId, testId, user.id, summary, hours, now)
+    await tx.query(
+      `INSERT INTO submissions (id, task_id, test_id, expert_id, summary, hours, status, review_note, created_at, reviewed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 'submitted', NULL, $7, NULL)
+       ON CONFLICT(test_id) DO UPDATE SET
+         summary = EXCLUDED.summary,
+         hours = EXCLUDED.hours,
+         status = 'submitted',
+         review_note = NULL,
+         created_at = EXCLUDED.created_at,
+         reviewed_at = NULL,
+         reviewed_by = NULL`,
+      [submissionId, taskId, testId, user.id, summary, hours, now],
+    )
 
-    const taskStatus = refreshTaskStatus(database, taskId)
+    const taskStatus = await refreshTaskStatus(tx, taskId)
 
-    recordStatusEvent(database, {
+    await recordStatusEvent(tx, {
       entityType: 'submission',
       entityId: submissionId,
       fromStatus: previous?.status ?? null,
@@ -415,7 +402,7 @@ export async function submitTestAction(formData: FormData): Promise<void> {
       now,
     })
     if (taskStatus !== task.status) {
-      recordStatusEvent(database, {
+      await recordStatusEvent(tx, {
         entityType: 'task',
         entityId: taskId,
         fromStatus: task.status,
@@ -424,12 +411,7 @@ export async function submitTestAction(formData: FormData): Promise<void> {
         now,
       })
     }
-
-    database.exec('COMMIT')
-  } catch (error) {
-    database.exec('ROLLBACK')
-    throw error
-  }
+  })
 
   revalidatePath('/portal')
   revalidatePath('/portal/tasks')
@@ -450,23 +432,26 @@ export async function addTaskTestAction(formData: FormData): Promise<void> {
   }
 
   const database = await getDb()
-  const task = database.prepare('SELECT id, status FROM tasks WHERE id = ?').get(taskId) as
-    | { id: string; status: TaskStatus }
-    | undefined
+  const task = await queryOne<{ id: string; status: TaskStatus }>(
+    database,
+    'SELECT id, status FROM tasks WHERE id = $1',
+    [taskId],
+  )
   if (!task) fail('/admin/tasks', 'That task could not be found.')
   if (task.status === 'submitted' || task.status === 'approved') {
     fail('/admin/tasks', 'Tests can only be added before review starts.')
   }
 
-  const position = database
-    .prepare('SELECT COALESCE(MAX(position), -1) + 1 AS next FROM task_tests WHERE task_id = ?')
-    .get(taskId) as { next: number }
+  const position = await queryOne<{ next: number }>(
+    database,
+    'SELECT COALESCE(MAX(position), -1) + 1 AS next FROM task_tests WHERE task_id = $1',
+    [taskId],
+  )
 
-  database
-    .prepare(
-      `INSERT INTO task_tests (id, task_id, title, input, position, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-    .run(`tst_${randomUUID()}`, taskId, title, input, position.next, new Date().toISOString())
+  await database.query(
+    `INSERT INTO task_tests (id, task_id, title, input, position, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+    [`tst_${randomUUID()}`, taskId, title, input, position?.next ?? 0, new Date().toISOString()],
+  )
 
   revalidatePath('/admin')
   revalidatePath('/admin/tasks')
@@ -485,7 +470,7 @@ export async function reviewSubmissionAction(formData: FormData): Promise<void> 
   if (!submissionId) fail('/admin/submissions', 'That review action is not valid.')
 
   const database = await getDb()
-  const outcome = reviewSubmission(database, {
+  const outcome = await reviewSubmission(database, {
     submissionId,
     decision,
     note,
@@ -507,7 +492,7 @@ export async function applyForTaskAction(formData: FormData): Promise<void> {
   if (!taskId) fail('/portal/tasks', 'Choose a task to apply for.')
 
   const database = await getDb()
-  const outcome = applyForTask(database, {
+  const outcome = await applyForTask(database, {
     taskId,
     expertId: user.id,
     message: text(formData.get('message')),
@@ -524,7 +509,7 @@ export async function applyForTaskAction(formData: FormData): Promise<void> {
 export async function reviewApplicationAction(formData: FormData): Promise<void> {
   const admin = await requireAdmin()
   const database = await getDb()
-  const outcome = reviewApplication(database, {
+  const outcome = await reviewApplication(database, {
     applicationId: text(formData.get('applicationId')),
     decision: text(formData.get('decision')),
     reviewerId: admin.id,
@@ -542,7 +527,7 @@ export async function reviewApplicationAction(formData: FormData): Promise<void>
 export async function createProjectAction(formData: FormData): Promise<void> {
   await requireAdmin()
   const database = await getDb()
-  const outcome = createProject(database, {
+  const outcome = await createProject(database, {
     name: text(formData.get('name')),
     client: text(formData.get('client')),
   })
@@ -557,7 +542,7 @@ export async function createProjectAction(formData: FormData): Promise<void> {
 export async function updateProjectAction(formData: FormData): Promise<void> {
   await requireAdmin()
   const database = await getDb()
-  const outcome = updateProject(database, {
+  const outcome = await updateProject(database, {
     id: text(formData.get('projectId')),
     name: text(formData.get('name')),
     client: text(formData.get('client')),
@@ -575,7 +560,7 @@ export async function updateProjectAction(formData: FormData): Promise<void> {
 export async function deleteProjectAction(formData: FormData): Promise<void> {
   await requireAdmin()
   const database = await getDb()
-  const outcome = deleteProject(database, text(formData.get('projectId')))
+  const outcome = await deleteProject(database, text(formData.get('projectId')))
   if (!outcome.ok) fail('/admin/projects', outcome.error)
 
   revalidatePath('/admin')
@@ -588,7 +573,7 @@ export async function createCriterionAction(formData: FormData): Promise<void> {
   await requireAdmin()
   const projectId = text(formData.get('projectId'))
   const database = await getDb()
-  const outcome = createCriterion(database, {
+  const outcome = await createCriterion(database, {
     projectId,
     code: text(formData.get('code')),
     label: text(formData.get('label')),
@@ -606,7 +591,7 @@ export async function createCriterionAction(formData: FormData): Promise<void> {
 export async function updateCriterionAction(formData: FormData): Promise<void> {
   await requireAdmin()
   const database = await getDb()
-  const outcome = updateCriterion(database, {
+  const outcome = await updateCriterion(database, {
     id: text(formData.get('criterionId')),
     code: text(formData.get('code')),
     label: text(formData.get('label')),
@@ -623,7 +608,7 @@ export async function updateCriterionAction(formData: FormData): Promise<void> {
 export async function deleteCriterionAction(formData: FormData): Promise<void> {
   await requireAdmin()
   const database = await getDb()
-  const outcome = deleteCriterion(database, text(formData.get('criterionId')))
+  const outcome = await deleteCriterion(database, text(formData.get('criterionId')))
   if (!outcome.ok) fail('/admin/projects', outcome.error)
 
   revalidatePath(`/admin/projects/${outcome.projectId}`)

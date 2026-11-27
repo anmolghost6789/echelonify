@@ -95,7 +95,7 @@ export default async function ApplyPage({ searchParams }: { searchParams: Search
                   Submit application
                 </button>
                 <p className="text-center text-[12px] text-faint">
-                  Demo only. Data is stored in the local SQLite database.
+                  Demo only. Data is stored in the configured Supabase Postgres database.
                 </p>
               </form>
             </>

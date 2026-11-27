@@ -2,7 +2,7 @@ import Link from 'next/link'
 
 import { Badge, Card, EmptyState, Stat, buttonClass } from '@/components/ui'
 import { requireExpert } from '@/lib/auth'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll, queryOne } from '@/lib/db'
 import { formatDate, formatMoney } from '@/lib/format'
 import type { PortalTaskRow } from '@/lib/types'
 
@@ -12,35 +12,35 @@ export default async function PortalPage() {
   const user = await requireExpert()
   const database = await getDb()
 
-  const counts = database
-    .prepare(
-      `SELECT
-         SUM(CASE WHEN status = 'assigned' THEN 1 ELSE 0 END) AS open,
-         SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END) AS in_review,
-         SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved
-       FROM tasks WHERE assignee_id = ?`,
-    )
-    .get(user.id) as { open: number | null; in_review: number | null; approved: number | null }
+  const counts = (await queryOne<{ open: number | null; in_review: number | null; approved: number | null }>(
+    database,
+    `SELECT
+       SUM(CASE WHEN status = 'assigned' THEN 1 ELSE 0 END)::int AS open,
+       SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END)::int AS in_review,
+       SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END)::int AS approved
+     FROM tasks WHERE assignee_id = $1`,
+    [user.id],
+  )) ?? { open: 0, in_review: 0, approved: 0 }
 
-  const earnings = database
-    .prepare(
-      `SELECT COALESCE(ROUND(SUM(s.hours * t.rate_cents)), 0) AS cents
-       FROM submissions s JOIN tasks t ON t.id = s.task_id
-       WHERE s.expert_id = ? AND s.status = 'approved'`,
-    )
-    .get(user.id) as { cents: number }
+  const earnings = (await queryOne<{ cents: number }>(
+    database,
+    `SELECT COALESCE(ROUND(SUM(s.hours * t.rate_cents)::numeric)::double precision, 0) AS cents
+     FROM submissions s JOIN tasks t ON t.id = s.task_id
+     WHERE s.expert_id = $1 AND s.status = 'approved'`,
+    [user.id],
+  )) ?? { cents: 0 }
 
-  const tasks = database
-    .prepare(
-      `SELECT t.*, p.name AS project_name, p.client,
-              s.id AS submission_id, s.status AS submission_status, s.review_note
-       FROM tasks t
-       JOIN projects p ON p.id = t.project_id
-       LEFT JOIN submissions s ON s.task_id = t.id
-       WHERE t.assignee_id = ?
-       ORDER BY CASE t.status WHEN 'assigned' THEN 0 WHEN 'submitted' THEN 1 ELSE 2 END, t.due_at ASC`,
-    )
-    .all(user.id) as unknown as PortalTaskRow[]
+  const tasks = await queryAll<PortalTaskRow>(
+    database,
+    `SELECT t.*, p.name AS project_name, p.client,
+            s.id AS submission_id, s.status AS submission_status, s.review_note
+     FROM tasks t
+     JOIN projects p ON p.id = t.project_id
+     LEFT JOIN submissions s ON s.task_id = t.id
+     WHERE t.assignee_id = $1
+     ORDER BY CASE t.status WHEN 'assigned' THEN 0 WHEN 'submitted' THEN 1 ELSE 2 END, t.due_at ASC`,
+    [user.id],
+  )
 
   return (
     <div>

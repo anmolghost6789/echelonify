@@ -1,7 +1,7 @@
 import { Badge, Card, EmptyState, buttonClass, inputClass } from '@/components/ui'
 import { reviewSubmissionAction } from '@/lib/actions'
 import { requireAdmin } from '@/lib/auth'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll } from '@/lib/db'
 import { formatDateTime, formatMoney } from '@/lib/format'
 import type { SubmissionRevisionRow, SubmissionRow } from '@/lib/types'
 
@@ -11,27 +11,25 @@ export default async function AdminSubmissionsPage() {
   await requireAdmin()
   const database = await getDb()
 
-  const submissions = database
-    .prepare(
-      `SELECT s.id, s.task_id, s.expert_id, s.summary, s.hours, s.status, s.review_note,
-              s.created_at, s.reviewed_at, s.reviewed_by, t.title AS task_title, t.rate_cents,
-              tt.title AS test_title, u.name AS expert_name, r.name AS reviewer_name
-       FROM submissions s
-       JOIN tasks t ON t.id = s.task_id
-       LEFT JOIN task_tests tt ON tt.id = s.test_id
-       JOIN users u ON u.id = s.expert_id
-       LEFT JOIN users r ON r.id = s.reviewed_by
-       ORDER BY CASE s.status WHEN 'submitted' THEN 0 ELSE 1 END, s.created_at DESC`,
-    )
-    .all() as unknown as SubmissionRow[]
+  const submissions = await queryAll<SubmissionRow>(
+    database,
+    `SELECT s.id, s.task_id, s.expert_id, s.summary, s.hours, s.status, s.review_note,
+            s.created_at, s.reviewed_at, s.reviewed_by, t.title AS task_title, t.rate_cents,
+            tt.title AS test_title, u.name AS expert_name, r.name AS reviewer_name
+     FROM submissions s
+     JOIN tasks t ON t.id = s.task_id
+     LEFT JOIN task_tests tt ON tt.id = s.test_id
+     JOIN users u ON u.id = s.expert_id
+     LEFT JOIN users r ON r.id = s.reviewed_by
+     ORDER BY CASE s.status WHEN 'submitted' THEN 0 ELSE 1 END, s.created_at DESC`,
+  )
 
-  const revisions = database
-    .prepare(
-      `SELECT id, submission_id, summary, hours, status, review_note, created_at, archived_at
-       FROM submission_revisions
-       ORDER BY archived_at DESC`,
-    )
-    .all() as unknown as SubmissionRevisionRow[]
+  const revisions = await queryAll<SubmissionRevisionRow>(
+    database,
+    `SELECT id, submission_id, summary, hours, status, review_note, created_at, archived_at
+     FROM submission_revisions
+     ORDER BY archived_at DESC`,
+  )
 
   const revisionsBySubmission = new Map<string, SubmissionRevisionRow[]>()
   for (const revision of revisions) {

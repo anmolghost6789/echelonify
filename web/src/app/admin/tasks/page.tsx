@@ -8,7 +8,7 @@ import {
   reviewApplicationAction,
 } from '@/lib/actions'
 import { requireAdmin } from '@/lib/auth'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll } from '@/lib/db'
 import { formatDate, formatMoney } from '@/lib/format'
 import type { ProjectRow, TaskStatus } from '@/lib/types'
 
@@ -42,38 +42,38 @@ export default async function AdminTasksPage() {
   await requireAdmin()
   const database = await getDb()
 
-  const projects = database
-    .prepare("SELECT id, name, client, status, created_at FROM projects WHERE status = 'active' ORDER BY name")
-    .all() as unknown as ProjectRow[]
+  const projects = await queryAll<ProjectRow>(
+    database,
+    "SELECT id, name, client, status, created_at FROM projects WHERE status = 'active' ORDER BY name",
+  )
 
-  const experts = database
-    .prepare("SELECT id, name FROM users WHERE role = 'expert' AND status = 'active' ORDER BY name")
-    .all() as unknown as Array<{ id: string; name: string }>
+  const experts = await queryAll<{ id: string; name: string }>(
+    database,
+    "SELECT id, name FROM users WHERE role = 'expert' AND status = 'active' ORDER BY name",
+  )
 
-  const tasks = database
-    .prepare(
-      `SELECT t.id, t.title, t.domain, t.status, t.rate_cents, t.due_at, t.project_id,
-              p.name AS project_name, u.name AS expert_name, t.assignee_id,
-              (SELECT COUNT(*) FROM rubric_criteria c WHERE c.project_id = p.id) AS criterion_count,
-              (SELECT COUNT(*) FROM task_tests tt WHERE tt.task_id = t.id) AS test_count
-       FROM tasks t
-       JOIN projects p ON p.id = t.project_id
-       LEFT JOIN users u ON u.id = t.assignee_id
-       ORDER BY CASE t.status WHEN 'submitted' THEN 0 WHEN 'unassigned' THEN 1 WHEN 'assigned' THEN 2 ELSE 3 END,
-                t.created_at DESC`,
-    )
-    .all() as unknown as AdminTaskRow[]
+  const tasks = await queryAll<AdminTaskRow>(
+    database,
+    `SELECT t.id, t.title, t.domain, t.status, t.rate_cents, t.due_at, t.project_id,
+            p.name AS project_name, u.name AS expert_name, t.assignee_id,
+            (SELECT COUNT(*)::int FROM rubric_criteria c WHERE c.project_id = p.id) AS criterion_count,
+            (SELECT COUNT(*)::int FROM task_tests tt WHERE tt.task_id = t.id) AS test_count
+     FROM tasks t
+     JOIN projects p ON p.id = t.project_id
+     LEFT JOIN users u ON u.id = t.assignee_id
+     ORDER BY CASE t.status WHEN 'submitted' THEN 0 WHEN 'unassigned' THEN 1 WHEN 'assigned' THEN 2 ELSE 3 END,
+              t.created_at DESC`,
+  )
 
-  const applications = database
-    .prepare(
-      `SELECT a.id, a.task_id, a.message, a.created_at, u.name AS expert_name, p.headline
-       FROM task_applications a
-       JOIN users u ON u.id = a.expert_id
-       LEFT JOIN expert_profiles p ON p.user_id = u.id
-       WHERE a.status = 'pending'
-       ORDER BY a.created_at ASC`,
-    )
-    .all() as unknown as PendingApplicationRow[]
+  const applications = await queryAll<PendingApplicationRow>(
+    database,
+    `SELECT a.id, a.task_id, a.message, a.created_at, u.name AS expert_name, p.headline
+     FROM task_applications a
+     JOIN users u ON u.id = a.expert_id
+     LEFT JOIN expert_profiles p ON p.user_id = u.id
+     WHERE a.status = 'pending'
+     ORDER BY a.created_at ASC`,
+  )
 
   const applicationsByTask = new Map<string, PendingApplicationRow[]>()
   for (const application of applications) {

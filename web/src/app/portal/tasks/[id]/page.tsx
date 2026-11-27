@@ -5,7 +5,7 @@ import { Badge, Card, Field, buttonClass, inputClass, textareaClass } from '@/co
 import { applyForTaskAction, submitTestAction } from '@/lib/actions'
 import { requireExpert } from '@/lib/auth'
 import { listCriteria } from '@/lib/catalog'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll, queryOne } from '@/lib/db'
 import { formatDate, formatDateTime, formatMoney } from '@/lib/format'
 import type { ApplicationStatus, PortalTaskRow, SubmissionStatus } from '@/lib/types'
 
@@ -41,16 +41,16 @@ export default async function TaskDetailPage({ params, searchParams }: PageProps
   const query = await searchParams
   const database = await getDb()
 
-  const task = database
-    .prepare(
-      `SELECT t.*, p.name AS project_name, p.client, p.status AS project_status,
-              a.status AS application_status, a.message AS application_message
-       FROM tasks t
-       JOIN projects p ON p.id = t.project_id
-       LEFT JOIN task_applications a ON a.task_id = t.id AND a.expert_id = ?
-       WHERE t.id = ?`,
-    )
-    .get(user.id, id) as unknown as TaskDetail | undefined
+  const task = await queryOne<TaskDetail>(
+    database,
+    `SELECT t.*, p.name AS project_name, p.client, p.status AS project_status,
+            a.status AS application_status, a.message AS application_message
+     FROM tasks t
+     JOIN projects p ON p.id = t.project_id
+     LEFT JOIN task_applications a ON a.task_id = t.id AND a.expert_id = $1
+     WHERE t.id = $2`,
+    [user.id, id],
+  )
 
   if (!task) notFound()
 
@@ -58,18 +58,18 @@ export default async function TaskDetailPage({ params, searchParams }: PageProps
   const openForApplications = task.status === 'unassigned' && task.project_status === 'active'
   if (!assigned && !openForApplications) notFound()
 
-  const criteria = listCriteria(database, task.project_id)
-  const tests = database
-    .prepare(
-      `SELECT tt.id, tt.title, tt.input, tt.position,
-              s.id AS submission_id, s.status AS submission_status, s.summary, s.hours,
-              s.review_note, s.created_at AS submitted_at
-       FROM task_tests tt
-       LEFT JOIN submissions s ON s.test_id = tt.id AND s.expert_id = ?
-       WHERE tt.task_id = ?
-       ORDER BY tt.position, tt.created_at`,
-    )
-    .all(user.id, task.id) as unknown as TestRow[]
+  const criteria = await listCriteria(database, task.project_id)
+  const tests = await queryAll<TestRow>(
+    database,
+    `SELECT tt.id, tt.title, tt.input, tt.position,
+            s.id AS submission_id, s.status AS submission_status, s.summary, s.hours,
+            s.review_note, s.created_at AS submitted_at
+     FROM task_tests tt
+     LEFT JOIN submissions s ON s.test_id = tt.id AND s.expert_id = $1
+     WHERE tt.task_id = $2
+     ORDER BY tt.position, tt.created_at`,
+    [user.id, task.id],
+  )
 
   const approvedTests = tests.filter((test) => test.submission_status === 'approved').length
   const status = assigned ? task.status : 'open'

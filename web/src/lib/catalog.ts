@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
 
-import { isUniqueConstraintError } from './db'
+import { isUniqueConstraintError, queryAll, queryOne, type DbExecutor } from './db-types'
 import type { ProjectStatus, RubricCriterionRow } from './types'
 
 export type CatalogResult<T extends object = Record<string, never>> =
@@ -55,80 +54,81 @@ function criterionFields(input: {
   return { ok: true, code, label, description, weight: input.weight }
 }
 
-export function createProject(
-  database: DatabaseSync,
+export async function createProject(
+  database: DbExecutor,
   input: { name: string; client: string },
   now = new Date().toISOString(),
-): CatalogResult<{ id: string }> {
+): Promise<CatalogResult<{ id: string }>> {
   const fields = projectFields(input)
   if (!fields.ok) return fields
 
   const id = `prj_${randomUUID()}`
-  database
-    .prepare(
-      `INSERT INTO projects (id, name, client, status, created_at, updated_at)
-       VALUES (?, ?, ?, 'active', ?, ?)`,
-    )
-    .run(id, fields.name, fields.client, now, now)
+  await database.query(
+    `INSERT INTO projects (id, name, client, status, created_at, updated_at)
+     VALUES ($1, $2, $3, 'active', $4, $5)`,
+    [id, fields.name, fields.client, now, now],
+  )
   return { ok: true, id }
 }
 
-export function updateProject(
-  database: DatabaseSync,
+export async function updateProject(
+  database: DbExecutor,
   input: { id: string; name: string; client: string; status: ProjectStatus },
   now = new Date().toISOString(),
-): CatalogResult<{ id: string }> {
+): Promise<CatalogResult<{ id: string }>> {
   const fields = projectFields(input)
   if (!fields.ok) return fields
   if (input.status !== 'active' && input.status !== 'archived') {
     return invalid('Choose a valid project status.')
   }
 
-  const existing = database.prepare('SELECT id FROM projects WHERE id = ?').get(input.id)
+  const existing = await queryOne(database, 'SELECT id FROM projects WHERE id = $1', [input.id])
   if (!existing) return invalid('That project could not be found.')
 
-  database
-    .prepare('UPDATE projects SET name = ?, client = ?, status = ?, updated_at = ? WHERE id = ?')
-    .run(fields.name, fields.client, input.status, now, input.id)
+  await database.query(
+    'UPDATE projects SET name = $1, client = $2, status = $3, updated_at = $4 WHERE id = $5',
+    [fields.name, fields.client, input.status, now, input.id],
+  )
   return { ok: true, id: input.id }
 }
 
 /** Deleting is only allowed for empty projects; projects with work are archived. */
-export function deleteProject(database: DatabaseSync, id: string): CatalogResult<{ id: string }> {
-  const project = database.prepare('SELECT id FROM projects WHERE id = ?').get(id)
+export async function deleteProject(database: DbExecutor, id: string): Promise<CatalogResult<{ id: string }>> {
+  const project = await queryOne(database, 'SELECT id FROM projects WHERE id = $1', [id])
   if (!project) return invalid('That project could not be found.')
 
-  const tasks = database.prepare('SELECT COUNT(*) AS count FROM tasks WHERE project_id = ?').get(id) as {
-    count: number
-  }
-  if (tasks.count > 0) {
+  const tasks = await queryOne<{ count: number }>(
+    database,
+    'SELECT COUNT(*)::int AS count FROM tasks WHERE project_id = $1',
+    [id],
+  )
+  if ((tasks?.count ?? 0) > 0) {
     return invalid('This project still has tasks. Archive it instead of deleting it.')
   }
 
-  database.prepare('DELETE FROM rubric_criteria WHERE project_id = ?').run(id)
-  database.prepare('DELETE FROM projects WHERE id = ?').run(id)
+  await database.query('DELETE FROM rubric_criteria WHERE project_id = $1', [id])
+  await database.query('DELETE FROM projects WHERE id = $1', [id])
   return { ok: true, id }
 }
 
-export function createCriterion(
-  database: DatabaseSync,
+export async function createCriterion(
+  database: DbExecutor,
   input: { projectId: string; code: string; label: string; description: string; weight: number },
   now = new Date().toISOString(),
-): CatalogResult<{ id: string; projectId: string }> {
+): Promise<CatalogResult<{ id: string; projectId: string }>> {
   const fields = criterionFields(input)
   if (!fields.ok) return fields
 
-  const project = database.prepare('SELECT id FROM projects WHERE id = ?').get(input.projectId)
+  const project = await queryOne(database, 'SELECT id FROM projects WHERE id = $1', [input.projectId])
   if (!project) return invalid('That project could not be found.')
 
   const id = `crit_${randomUUID()}`
   try {
-    database
-      .prepare(
-        `INSERT INTO rubric_criteria (id, project_id, code, label, description, weight, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(id, input.projectId, fields.code, fields.label, fields.description, fields.weight, now)
+    await database.query(
+      `INSERT INTO rubric_criteria (id, project_id, code, label, description, weight, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [id, input.projectId, fields.code, fields.label, fields.description, fields.weight, now],
+    )
   } catch (error) {
     if (isUniqueConstraintError(error)) return invalid('That criterion code is already used in this project.')
     throw error
@@ -136,22 +136,25 @@ export function createCriterion(
   return { ok: true, id, projectId: input.projectId }
 }
 
-export function updateCriterion(
-  database: DatabaseSync,
+export async function updateCriterion(
+  database: DbExecutor,
   input: { id: string; code: string; label: string; description: string; weight: number },
-): CatalogResult<{ id: string; projectId: string }> {
-  const row = database.prepare('SELECT project_id FROM rubric_criteria WHERE id = ?').get(input.id) as
-    | { project_id: string }
-    | undefined
+): Promise<CatalogResult<{ id: string; projectId: string }>> {
+  const row = await queryOne<{ project_id: string }>(
+    database,
+    'SELECT project_id FROM rubric_criteria WHERE id = $1',
+    [input.id],
+  )
   if (!row) return invalid('That criterion could not be found.')
 
   const fields = criterionFields(input)
   if (!fields.ok) return fields
 
   try {
-    database
-      .prepare('UPDATE rubric_criteria SET code = ?, label = ?, description = ?, weight = ? WHERE id = ?')
-      .run(fields.code, fields.label, fields.description, fields.weight, input.id)
+    await database.query(
+      'UPDATE rubric_criteria SET code = $1, label = $2, description = $3, weight = $4 WHERE id = $5',
+      [fields.code, fields.label, fields.description, fields.weight, input.id],
+    )
   } catch (error) {
     if (isUniqueConstraintError(error)) return invalid('That criterion code is already used in this project.')
     throw error
@@ -159,24 +162,26 @@ export function updateCriterion(
   return { ok: true, id: input.id, projectId: row.project_id }
 }
 
-export function deleteCriterion(
-  database: DatabaseSync,
+export async function deleteCriterion(
+  database: DbExecutor,
   id: string,
-): CatalogResult<{ id: string; projectId: string }> {
-  const row = database.prepare('SELECT project_id FROM rubric_criteria WHERE id = ?').get(id) as
-    | { project_id: string }
-    | undefined
+): Promise<CatalogResult<{ id: string; projectId: string }>> {
+  const row = await queryOne<{ project_id: string }>(
+    database,
+    'SELECT project_id FROM rubric_criteria WHERE id = $1',
+    [id],
+  )
   if (!row) return invalid('That criterion could not be found.')
 
-  database.prepare('DELETE FROM rubric_criteria WHERE id = ?').run(id)
+  await database.query('DELETE FROM rubric_criteria WHERE id = $1', [id])
   return { ok: true, id, projectId: row.project_id }
 }
 
-export function listCriteria(database: DatabaseSync, projectId: string): RubricCriterionRow[] {
-  return database
-    .prepare(
-      `SELECT id, project_id, code, label, description, weight, created_at
-       FROM rubric_criteria WHERE project_id = ? ORDER BY code`,
-    )
-    .all(projectId) as unknown as RubricCriterionRow[]
+export function listCriteria(database: DbExecutor, projectId: string): Promise<RubricCriterionRow[]> {
+  return queryAll<RubricCriterionRow>(
+    database,
+    `SELECT id, project_id, code, label, description, weight, created_at
+     FROM rubric_criteria WHERE project_id = $1 ORDER BY code`,
+    [projectId],
+  )
 }

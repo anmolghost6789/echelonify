@@ -5,7 +5,7 @@ import { Badge, Card, EmptyState, Field, buttonClass, inputClass, textareaClass 
 import { createCriterionAction, deleteCriterionAction, updateCriterionAction } from '@/lib/actions'
 import { requireAdmin } from '@/lib/auth'
 import { listCriteria } from '@/lib/catalog'
-import { getDb } from '@/lib/db'
+import { getDb, queryAll, queryOne } from '@/lib/db'
 import { formatDate } from '@/lib/format'
 import type { ProjectRow, TaskStatus } from '@/lib/types'
 
@@ -26,21 +26,23 @@ export default async function AdminProjectPage({ params }: { params: Promise<{ i
   const { id } = await params
   const database = await getDb()
 
-  const project = database
-    .prepare('SELECT id, name, client, status, created_at, updated_at FROM projects WHERE id = ?')
-    .get(id) as ProjectRow | undefined
+  const project = await queryOne<ProjectRow>(
+    database,
+    'SELECT id, name, client, status, created_at, updated_at FROM projects WHERE id = $1',
+    [id],
+  )
   if (!project) notFound()
 
-  const criteria = listCriteria(database, id)
-  const tasks = database
-    .prepare(
-      `SELECT t.id, t.title, t.status, t.due_at, u.name AS expert_name
-       FROM tasks t
-       LEFT JOIN users u ON u.id = t.assignee_id
-       WHERE t.project_id = ?
-       ORDER BY t.created_at DESC`,
-    )
-    .all(id) as unknown as ProjectTaskRow[]
+  const criteria = await listCriteria(database, id)
+  const tasks = await queryAll<ProjectTaskRow>(
+    database,
+    `SELECT t.id, t.title, t.status, t.due_at, u.name AS expert_name
+     FROM tasks t
+     LEFT JOIN users u ON u.id = t.assignee_id
+     WHERE t.project_id = $1
+     ORDER BY t.created_at DESC`,
+    [id],
+  )
 
   return (
     <div className="max-w-4xl">

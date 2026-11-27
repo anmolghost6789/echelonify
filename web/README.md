@@ -2,7 +2,7 @@
 
 A Next.js 16 application for the Echelonify evaluation business. This is the
 foundation for v1: public marketing surfaces, standalone expert accounts, an
-expert portal and an admin operations area backed by SQLite.
+expert portal and an admin operations area backed by Supabase Postgres (`pg`).
 
 The original Vite marketing site remains in the repository root and is
 untouched. This app lives in `web/` and is intended to replace it once the
@@ -10,27 +10,28 @@ portal ships.
 
 ## Run locally
 
-Use Node 22 (the bundled `.node-runtime` Node 22 works) and Bun:
+Use Node 22+ and Bun:
 
 ```bash
 cd web
 bun install
-bun run dev        # http://127.0.0.1:3000
+cp .env.example .env.local   # set POSTGRES_URL / POSTGRES_URL_NON_POOLING
+bun run dev                  # http://127.0.0.1:3000
 bun run typecheck
 bun run test
 bun run build
 ```
 
-`bun run test` uses Node's built-in test runner against in-memory SQLite, so
-Node 22 must be the `node` on `PATH`. The suites cover password hashing,
-sign-in rules, session lifecycle and expiry, redirect sanitising, rate
-limiting, migrations, route/task permissions, expert status transitions and
-submission review transitions.
+`bun run test` uses Node's built-in test runner against in-memory PostgreSQL
+(`@electric-sql/pglite`), so no external Postgres server is required to run the
+test suite. The suites cover password hashing, sign-in rules, session lifecycle
+and expiry, redirect sanitising, rate limiting, migrations, route/task
+permissions, expert status transitions and submission review transitions.
 
-The SQLite database is created at `web/data/echelonify.db` on first use,
-migrated, and seeded automatically. Set `DATABASE_PATH` to override the
-location; `bun run db:reset` honours the same variable and removes the database
-plus its WAL files.
+On first database connection, the schema is migrated and seeded automatically
+against the Postgres instance configured by `POSTGRES_URL` / `DATABASE_URL`
+(preferring `POSTGRES_URL_NON_POOLING` for migrations). `bun run db:reset` drops
+those tables so the next request recreates and seeds them.
 
 The dev server keeps the database connection in a global, so restart it after a
 schema change (the migration runs when the connection opens).
@@ -95,10 +96,10 @@ Admin (admins only):
 - **Project catalog**: `src/lib/catalog.ts` owns project and rubric-criterion
   rules (field limits, criterion codes, weights, guarded deletes) so the server
   actions stay thin and the rules are unit-tested.
-- **SQLite** via Node's built-in `node:sqlite` (`DatabaseSync`) with WAL mode and
-  foreign keys. Schema changes go through versioned migrations
-  (`src/lib/migrations.ts`, `schema_migrations` table); the app never relies on
-  `CREATE TABLE IF NOT EXISTS` to evolve a database.
+- **Postgres (`pg`)** with connection pooling (`POSTGRES_URL`,
+  `POSTGRES_URL_NON_POOLING`, or `DATABASE_URL` for Supabase Postgres on Vercel)
+  and versioned migrations (`src/lib/migrations.ts`, `schema_migrations` table);
+  the app never relies on `CREATE TABLE IF NOT EXISTS` alone to evolve a database.
 - **Seed data** is synthetic; no client-derived information is used.
 
 ### Data model
