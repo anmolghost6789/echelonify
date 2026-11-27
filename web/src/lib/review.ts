@@ -1,0 +1,147 @@
+import type { DatabaseSync } from 'node:sqlite'
+
+import { recordStatusEvent } from './history'
+import { canApproveSubmission } from './permissions'
+import type { SubmissionStatus, TaskStatus } from './types'
+
+export type ReviewDecision = 'approve' | 'changes'
+
+export type ReviewOutcome = { ok: true; taskId: string } | { ok: false; error: string }
+
+type ReviewRow = {
+  id: string
+  task_id: string
+  expert_id: string
+  submission_status: SubmissionStatus
+  task_status: TaskStatus
+  assignee_id: string | null
+}
+
+function invalid(error: string): ReviewOutcome {
+  return { ok: false, error }
+}
+
+/**
+ * Derives the task status from its tests: any submission awaiting review keeps
+ * the task in review, and the task is complete only when every test is approved.
+ * Tasks without an assignee keep their current status.
+ */
+export function refreshTaskStatus(database: DatabaseSync, taskId: string): TaskStatus {
+  const task = database.prepare('SELECT status, assignee_id FROM tasks WHERE id = ?').get(taskId) as
+    | { status: TaskStatus; assignee_id: string | null }
+    | undefined
+  if (!task || !task.assignee_id) return task?.status ?? 'assigned'
+
+  const tests = database.prepare('SELECT COUNT(*) AS count FROM task_tests WHERE task_id = ?').get(taskId) as {
+    count: number
+  }
+  const submissions = database
+    .prepare('SELECT status FROM submissions WHERE task_id = ?')
+    .all(taskId) as Array<{ status: SubmissionStatus }>
+
+  let status: TaskStatus = 'assigned'
+  if (submissions.some((submission) => submission.status === 'submitted')) {
+    status = 'submitted'
+  } else if (
+    tests.count > 0 &&
+    submissions.length === tests.count &&
+    submissions.every((submission) => submission.status === 'approved')
+  ) {
+    status = 'approved'
+  }
+
+  if (status !== task.status) {
+    database.prepare('UPDATE tasks SET status = ? WHERE id = ?').run(status, taskId)
+  }
+  return status
+}
+
+/**
+ * Applies one admin decision to a test submission that is still awaiting review.
+ * A task can have several tests, so reviews do not require the whole task to be
+ * in review; the task status is recalculated afterwards. Reviewer identity and
+ * every status change are recorded.
+ */
+export function reviewSubmission(
+  database: DatabaseSync,
+  input: { submissionId: string; decision: string; note: string; reviewerId: string; now?: string },
+): ReviewOutcome {
+  if (input.decision !== 'approve' && input.decision !== 'changes') {
+    return invalid('That review action is not valid.')
+  }
+
+  const note = input.note.trim()
+  if (input.decision === 'changes' && !note) {
+    return invalid('Explain the changes needed before returning a submission.')
+  }
+
+  const submission = database
+    .prepare(
+      `SELECT s.id, s.task_id, s.expert_id, s.status AS submission_status,
+              t.status AS task_status, t.assignee_id
+       FROM submissions s
+       JOIN tasks t ON t.id = s.task_id
+       WHERE s.id = ?`,
+    )
+    .get(input.submissionId) as ReviewRow | undefined
+
+  if (!submission) return invalid('Submission not found.')
+  if (submission.submission_status !== 'submitted') {
+    return invalid('This submission has already been reviewed.')
+  }
+  if (submission.task_status === 'approved') {
+    return invalid('That task is already approved.')
+  }
+
+  const assignment = canApproveSubmission(submission.assignee_id, submission.expert_id)
+  if (!assignment.ok) return invalid(assignment.error)
+
+  const submissionStatus: SubmissionStatus = input.decision === 'approve' ? 'approved' : 'changes_requested'
+  const now = input.now ?? new Date().toISOString()
+
+  database.exec('BEGIN IMMEDIATE')
+  try {
+    const reviewed = database
+      .prepare(
+        `UPDATE submissions
+         SET status = ?, review_note = ?, reviewed_at = ?, reviewed_by = ?
+         WHERE id = ? AND status = 'submitted'`,
+      )
+      .run(submissionStatus, note || null, now, input.reviewerId, submission.id)
+
+    if (Number(reviewed.changes) !== 1) {
+      database.exec('ROLLBACK')
+      return invalid('This submission changed while you were reviewing it. Reload and try again.')
+    }
+
+    recordStatusEvent(database, {
+      entityType: 'submission',
+      entityId: submission.id,
+      fromStatus: 'submitted',
+      toStatus: submissionStatus,
+      actorId: input.reviewerId,
+      note: note || null,
+      now,
+    })
+
+    const taskStatus = refreshTaskStatus(database, submission.task_id)
+    if (taskStatus !== submission.task_status) {
+      recordStatusEvent(database, {
+        entityType: 'task',
+        entityId: submission.task_id,
+        fromStatus: submission.task_status,
+        toStatus: taskStatus,
+        actorId: input.reviewerId,
+        note: note || null,
+        now,
+      })
+    }
+
+    database.exec('COMMIT')
+  } catch (error) {
+    database.exec('ROLLBACK')
+    throw error
+  }
+
+  return { ok: true, taskId: submission.task_id }
+}
